@@ -1,0 +1,61 @@
+# Project Jellyfish Configuration File
+
+# Motor Configuration
+motor:
+  port: "/dev/ttyMOTOR"
+  baudrate: 38400
+  tick: 0.016  # 60Hz
+  
+  # Wave Motion Parameters
+  wave:
+    amplitude: 44.0  # degrees
+    frequency: 0.0169  # Hz
+    velocity: 100
+    acceleration: 32000
+  
+  # Command Parameters
+  left:
+    target: 0.0  # degrees
+    velocity: 60
+    acceleration: 30000
+    wait: 0  # ms
+  
+  right:
+    target: 50.0  # degrees
+    velocity: 60
+    acceleration: 30000
+    wait: 0  # ms
+
+# Train (AK809) Configuration
+train:
+  channel: "can0"
+  motor_id: 104
+  tick: 0.0025  # 400Hz
+  max_current: 10.0  # Amps
+  
+  # Homing Parameters
+  homing:
+    fast_velocity: -1000  # ERPM (빠른 homing 속도)
+    slow_velocity: -400   # ERPM (느린 homing 속도 - 스위치 후)
+    current_threshold: 1.2  # A (전류 임계값)
+  
+  # Velocity Profile Parameters
+  profile:
+    velocity: 3650  # ERPM (Target V)
+    a_velocity: 1000  # ERPM (A Target V - 양 끝 목표 속도)
+    acceleration: 400  # ERPM/s
+    hold_time: 88.0  # seconds (Target V 유지 시간)
+    a_hold_time: 5.0  # seconds (A Target V 유지 시간)
+    stop_time: 1.0  # seconds
+    direction: 1  # 1 or -1
+  
+  # Wave Motion Parameters
+  wave:
+    amplitude: 2000  # ERPM
+    frequency: 0.0369  # Hz
+
+# Arduino Configuration
+arduino:
+  port: "/dev/ttyARDUINO"
+  baudrate: 115200
+  tick: 0.01  # 100Hz

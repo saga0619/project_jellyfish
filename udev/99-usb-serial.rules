@@ -1,0 +1,11 @@
+# udev rules for persistent USB serial device names
+# This ensures Arduino (CH340) and Motor (FTDI) devices always get the same device names
+
+# CH340 Serial Converter (Arduino) - identified by vendor/product ID
+# VID: 1a86, PID: 7523
+# Note: devpath removed to allow device to work in any USB port
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyARDUINO", MODE="0666"
+
+# FTDI FT231X USB UART (Motor) - identified by vendor/product ID and serial number
+# VID: 0403, PID: 6015, Serial: D200NFRO
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6015", ATTRS{serial}=="D200NFRO", SYMLINK+="ttyMOTOR", MODE="0666"

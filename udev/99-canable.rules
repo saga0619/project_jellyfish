@@ -1,0 +1,8 @@
+# udev rules for CANable2 USB CAN adapter (slcan mode)
+# This rule automatically brings up the CAN interface when the device is connected
+
+# CANable2 device - MCS CANable2 (VID: 16d0, PID: 117e)
+# Using slcan mode via ttyACM
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="16d0", ATTRS{idProduct}=="117e", \
+    SYMLINK+="canable2", \
+    RUN+="/bin/sh -c '/usr/local/bin/setup-canable2.sh %k'"

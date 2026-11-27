@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Jellyfish Control GUI
+Comment=Motor and Train Control System
+Exec=/usr/bin/python3 /home/user/project_jellyfish/main_gui.py
+Icon=applications-science
+Terminal=false
+Categories=Science;Education;
+StartupNotify=true
+Path=/home/user/project_jellyfish
