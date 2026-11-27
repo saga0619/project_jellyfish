@@ -105,7 +105,8 @@ def main():
         motor = MotorWorker(
             port=motor_cfg['port'],
             baudrate=motor_cfg['baudrate'],
-            tick=motor_cfg.get('tick', 0.016)
+            tick=motor_cfg.get('tick', 0.016),
+            recording=config.get('recording')
         )
         motor.start()
         logging.info("Motor connected")
@@ -118,7 +119,8 @@ def main():
             channel=train_cfg['channel'],
             motor_id=train_cfg['motor_id'],
             tick=train_cfg.get('tick', 0.0025),
-            train_config=train_cfg
+            train_config=train_cfg,
+            recording=config.get('recording')
         )
         train.start()
         logging.info("Train connected")
@@ -148,7 +150,9 @@ def main():
             'amplitude': wave_cfg.get('amplitude', 7.5),
             'frequency': wave_cfg.get('frequency', 0.5),
             'vel': wave_cfg.get('velocity', 60),
-            'acc': wave_cfg.get('acceleration', 10000)
+            'acc': wave_cfg.get('acceleration', 10000),
+            'start_angle': wave_cfg.get('start_angle'),
+            'approach_vel': wave_cfg.get('approach_velocity')
         })
         
         # TRAIN: Velocity profile 시작

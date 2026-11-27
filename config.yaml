@@ -8,10 +8,12 @@ motor:
   
   # Wave Motion Parameters
   wave:
-    amplitude: 44.0  # degrees
+    amplitude: 31.395  # degrees
     frequency: 0.0169  # Hz
     velocity: 100
     acceleration: 32000
+    start_angle: 6.9  # degrees, wave 시작 각도 (0 ~ 2*amplitude). null이면 현재 위치에서 이어서 시작
+    approach_velocity: 30  # rpm (모터축), 시작 각도로 이동할 때 속도 (30rpm ≈ 2.6°/s)
   
   # Command Parameters
   left:
@@ -31,6 +33,8 @@ train:
   channel: "can0"
   motor_id: 104
   tick: 0.0025  # 400Hz
+  debug_log: false         # true: 디버깅용 상태 로그 출력 (움직이는 동안)
+  debug_log_interval: 1.0  # s, 디버그 로그 주기
 
   # Protection (AK80-9 KV100, V2.1 board: rated ~10.3A, peak ~22.3A)
   protection:
@@ -53,7 +57,8 @@ train:
     velocity: 3650  # ERPM (Target V)
     a_velocity: 1000  # ERPM (A Target V - 양 끝 목표 속도)
     acceleration: 400  # ERPM/s
-    hold_time: 88.0  # seconds (Target V 유지 시간)
+    down_accel1: 400  # ERPM/s, 하강 시작 가속(0 → a_velocity)만 별도 지정 (걸림 소리 완화). null이면 기존 방식
+    hold_time: 69.0  # seconds (Target V 유지 시간). 천장 근처 걸림 구간(적분 위치 ~12,190~12,500°) 진입 방지 (88초면 진입)
     a_hold_time: 5.0  # seconds (A Target V 유지 시간)
     stop_time: 1.0  # seconds
     direction: 1  # 1 or -1
@@ -68,3 +73,10 @@ arduino:
   port: "/dev/ttyARDUINO"
   baudrate: 115200
   tick: 0.01  # 100Hz
+
+# Data Recording (디버깅용 CSV 기록: train 매 틱(400Hz), wing 매 poll)
+recording:
+  enabled: true
+  dir: "recordings"     # 프로젝트 루트 기준
+  rotate_minutes: 60    # 파일 교체 주기
+  max_total_mb: 5000    # 디렉토리 총 용량 한도 (초과 시 오래된 파일 삭제)

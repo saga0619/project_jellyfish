@@ -9,6 +9,7 @@ import logging
 import pathlib
 import yaml
 import argparse
+import os
 from PyQt5 import QtWidgets, uic
 from PyQt5.QtCore import QTimer
 
@@ -39,6 +40,45 @@ def load_config(config_path='config.yaml'):
             'train': {'channel': 'can0', 'motor_id': 104},
             'arduino': {'port': '/dev/ttyARDUINO', 'baudrate': 115200}
         }
+
+
+def save_wave_config(values, config_path='config.yaml'):
+    """
+    config.yaml의 motor.wave 블록에서 지정한 키의 값만 바꿔 저장 (주석/순서 유지)
+    values: {'amplitude': 44.0, 'start_angle': None, ...}  None은 YAML null로 저장
+    """
+    def fmt(v):
+        return 'null' if v is None else str(v)
+
+    lines = open(config_path).read().split('\n')
+    # motor: → (들여쓰기 2) wave: 블록 찾기
+    i_motor = next(i for i, l in enumerate(lines) if l.rstrip() == 'motor:')
+    i_wave = next(i for i in range(i_motor + 1, len(lines)) if lines[i].rstrip() == '  wave:')
+    end = i_wave + 1
+    while end < len(lines) and (lines[end].startswith('    ') or lines[end].strip() == ''):
+        if lines[end].strip() == '' and not (end + 1 < len(lines) and lines[end + 1].startswith('    ')):
+            break
+        end += 1
+    remaining = dict(values)
+    for i in range(i_wave + 1, end):
+        l = lines[i]
+        key = l.strip().split(':', 1)[0]
+        if l.startswith('    ') and not l.startswith('     ') and key in remaining:
+            comment = ''
+            if '#' in l:
+                comment = '  #' + l.split('#', 1)[1]
+            lines[i] = f"    {key}: {fmt(remaining.pop(key))}{comment}"
+    # 없는 키는 블록 끝에 추가
+    insert_at = end
+    while insert_at > i_wave + 1 and lines[insert_at - 1].strip() == '':
+        insert_at -= 1
+    for k, v in remaining.items():
+        lines.insert(insert_at, f"    {k}: {fmt(v)}")
+        insert_at += 1
+    tmp = config_path + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write('\n'.join(lines))
+    os.replace(tmp, config_path)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -96,6 +136,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pushButton_send_right.clicked.connect(self.on_send_right_clicked)
         self.pushButton_repeat.clicked.connect(self.on_repeat_clicked)
         self.pushButton_wave.clicked.connect(self.on_wave_clicked)
+        self.pushButton_wave_save.clicked.connect(self.on_wave_save_clicked)
         self.pushButton_train_homing.clicked.connect(self.on_train_homing_clicked)
         self.pushButton_train_profile.clicked.connect(self.on_train_profile_clicked)
         self.pushButton_train_wave.clicked.connect(self.on_train_wave_clicked)
@@ -166,6 +207,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lineEdit_wave_frequency.setText(str(wave_cfg.get('frequency', 0.5)))
             self.lineEdit_wave_vel.setText(str(wave_cfg.get('velocity', 60)))
             self.lineEdit_wave_acc.setText(str(wave_cfg.get('acceleration', 10000)))
+            start_angle = wave_cfg.get('start_angle')
+            self.lineEdit_wave_start.setText('' if start_angle is None else str(start_angle))
+            self.lineEdit_wave_approach_vel.setText(str(wave_cfg.get('approach_velocity', 30)))
             
             # Train config
             train_cfg = self.config.get('train', {})
@@ -262,7 +306,7 @@ class MainWindow(QtWidgets.QMainWindow):
             baudrate = motor_config.get('baudrate', 38400)
             tick = motor_config.get('tick', 0.016)
             
-            self.motor_worker = MotorWorker(port, baudrate, tick)
+            self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
             self.motor_worker.start()
             
             # 연결 확인을 위해 잠시 대기 후 상태 체크
@@ -305,7 +349,7 @@ class MainWindow(QtWidgets.QMainWindow):
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
-            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
+            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
             self.train_worker.start()
             
             # Train은 CAN 메시지를 받으면 연결된 것으로 확인
@@ -501,6 +545,37 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pushButton_repeat.setStyleSheet("background-color: green; color: white; font-weight: bold;")
             self.label_repeat_status.setText("Stopped - Error")
     
+    def read_wave_start_inputs(self):
+        """GUI의 시작 각도/이동 속도 입력값 (시작 각도가 비어 있으면 None = 현재 위치에서 이어서)"""
+        txt = self.lineEdit_wave_start.text().strip()
+        start_angle = float(txt) if txt else None
+        approach_vel = int(self.lineEdit_wave_approach_vel.text().strip() or 30)
+        return start_angle, approach_vel
+
+    def on_wave_save_clicked(self):
+        """Wave 입력값을 config.yaml에 저장 (headless 서비스는 재시작 후 적용)"""
+        try:
+            start_angle, approach_vel = self.read_wave_start_inputs()
+            values = {
+                'amplitude': float(self.lineEdit_wave_amplitude.text()),
+                'frequency': float(self.lineEdit_wave_frequency.text()),
+                'velocity': int(self.lineEdit_wave_vel.text()),
+                'acceleration': int(self.lineEdit_wave_acc.text()),
+                'start_angle': start_angle,
+                'approach_velocity': approach_vel,
+            }
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Input Error", f"Wave 값이 올바르지 않습니다: {e}")
+            return
+        try:
+            save_wave_config(values)
+            self.config.setdefault('motor', {}).setdefault('wave', {}).update(values)
+            logging.info(f"Wave config saved to config.yaml: {values}")
+            self.label_wave_status.setText("Saved to config.yaml")
+        except Exception as e:
+            logging.error(f"Failed to save wave config: {e}")
+            QtWidgets.QMessageBox.warning(self, "Save Error", f"config.yaml 저장 실패: {e}")
+
     def on_wave_clicked(self):
         """Wave motion 버튼 핸들러"""
         if not self.motor_connected:
@@ -513,20 +588,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 frequency = float(self.lineEdit_wave_frequency.text())
                 vel = int(self.lineEdit_wave_vel.text())
                 acc = int(self.lineEdit_wave_acc.text())
-                
-                # Check position only when starting
-                current_pos = self.motor_worker.stat.get('qdeg', 0.0)
-                if abs(current_pos) > 0.5:
-                    QtWidgets.QMessageBox.warning(self, "Position Error", 
-                        "Cannot start wave motion. Position must be near 0°")
-                    return
+                start_angle, approach_vel = self.read_wave_start_inputs()
+                # 시작 각도로 먼저 이동하므로 0° 위치 확인은 하지 않음
                 
                 self.motor_worker.send_command({
                     'type': 'wave_start',
                     'amplitude': amplitude,
                     'frequency': frequency,
                     'vel': vel,
-                    'acc': acc
+                    'acc': acc,
+                    'start_angle': start_angle,
+                    'approach_vel': approach_vel
                 })
                 
                 self.wave_running = True
@@ -893,13 +965,16 @@ class MainWindow(QtWidgets.QMainWindow):
                                             frequency = float(self.lineEdit_wave_frequency.text())
                                             vel = int(self.lineEdit_wave_vel.text())
                                             acc = int(self.lineEdit_wave_acc.text())
+                                            start_angle, approach_vel = self.read_wave_start_inputs()
                                             
                                             self.motor_worker.send_command({
                                                 'type': 'wave_start',
                                                 'amplitude': amplitude,
                                                 'frequency': frequency,
                                                 'vel': vel,
-                                                'acc': acc
+                                                'acc': acc,
+                                                'start_angle': start_angle,
+                                                'approach_vel': approach_vel
                                             })
                                             self.wave_running = True
                                             self.pushButton_wave.setText("STOP WAVE")
@@ -1139,7 +1214,7 @@ class CoreWorker:
             baudrate = motor_config.get('baudrate', 38400)
             tick = motor_config.get('tick', 0.016)
             
-            self.motor_worker = MotorWorker(port, baudrate, tick)
+            self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
             self.motor_worker.start()
             time.sleep(0.1)
             
@@ -1166,7 +1241,7 @@ class CoreWorker:
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
-            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
+            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
             self.train_worker.start()
             time.sleep(0.5)
             
@@ -1429,6 +1504,9 @@ def main():
                 self.train_connected = False
                 self.arduino_connected = False
                 self.auto_homing_triggered = False
+                self.homing_trigger_time = None   # 홈잉 명령 시각
+                self.sequence_running = False     # bit2로 wave/profile 시작했는지
+                self.last_wait_log = 0.0
                 
                 # LED state machine
                 self.system_state = "WAITING_CONNECTION"
@@ -1451,7 +1529,7 @@ def main():
                     baudrate = motor_config.get('baudrate', 38400)
                     tick = motor_config.get('tick', 0.016)
                     
-                    self.motor_worker = MotorWorker(port, baudrate, tick)
+                    self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
                     self.motor_worker.start()
                     time.sleep(0.1)
                     
@@ -1468,7 +1546,7 @@ def main():
                     motor_id = train_config.get('motor_id', 104)
                     tick = train_config.get('tick', 0.0025)
                     
-                    self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
+                    self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
                     self.train_worker.start()
                     time.sleep(0.5)
                     
@@ -1618,7 +1696,7 @@ def main():
                         baudrate = motor_config.get('baudrate', 38400)
                         tick = motor_config.get('tick', 0.016)
                         
-                        self.motor_worker = MotorWorker(port, baudrate, tick)
+                        self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
                         self.motor_worker.start()
                         time.sleep(0.1)
                         
@@ -1637,7 +1715,7 @@ def main():
                         motor_id = train_config.get('motor_id', 104)
                         tick = train_config.get('tick', 0.0025)
                         
-                        self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
+                        self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
                         self.train_worker.start()
                         time.sleep(0.5)
                         
@@ -1687,9 +1765,11 @@ def main():
                                     motor_st = self.motor_worker.get_status()
                                     if motor_st and motor_st.get('run', False):
                                         self.auto_homing_triggered = True
+                                        self.homing_trigger_time = time.time()
                                         logging.info("AUTO HOMING: Starting homing sequence...")
                                         
-                                        # Start motor homing
+                                        # Start motor homing (wave가 돌고 있으면 먼저 정지)
+                                        self.motor_worker.send_command({'type': 'wave_stop'})
                                         self.motor_worker.send_command({'type': 'homing'})
                                         
                                         # Start train homing
@@ -1743,104 +1823,121 @@ def main():
                                         'switch_status': switch_val
                                     })
                                 
-                                # Bit2 toggle processing
+                                # Bit2 processing
+                                # - OFF 전환: wave/profile 정지
+                                # - ON 상태 유지 중: 홈잉이 끝났고 아직 시작 안 했으면 시작 (레벨 기준)
+                                #   (bit2가 이미 ON인 채로 서비스가 시작돼도 홈잉 후 정상 시작되도록)
                                 bit2 = (switch_val >> 2) & 0x01
                                 if bit2 != self.last_bit2_state:
                                     self.last_bit2_state = bit2
-                                    
+                                    if bit2 == 0:
+                                        # Bit2 OFF: Stop motor wave and train profile
+                                        logging.info("BIT2 OFF: Stopping motor wave and train profile...")
+                                        self.sequence_running = False
+
+                                        if self.motor_worker:
+                                            self.motor_worker.send_command({'type': 'wave_stop'})
+                                            logging.info("BIT2: Motor wave stopped")
+
+                                        if self.train_worker:
+                                            self.train_worker.send_command({'type': 'stop_profile'})
+                                            logging.info("BIT2: Train profile stopped")
+
+                                if bit2 == 1 and not self.sequence_running:
                                     # Get motor and train homing status
                                     motor_running = False
                                     motor_homing_done = False
                                     train_homing_done = False
-                                    
+
                                     if self.motor_worker:
                                         motor_st = self.motor_worker.get_status()
                                         if motor_st:
                                             motor_running = motor_st.get('run', False)
                                             motor_homing_done = motor_st.get('homing', False)
-                                    
+
                                     if self.train_worker:
                                         train_st = self.train_worker.get_status()
                                         if train_st:
                                             phase = train_st.get('phase', '')
                                             train_homing_done = 'HOMING' not in phase
-                                    
-                                    if bit2 == 1:
-                                        # auto_homing_enabled=False: bit2 triggers homing
-                                        if not self.auto_homing_enabled and not self.auto_homing_triggered:
-                                            all_connected = (self.motor_connected and self.train_connected and self.arduino_connected)
-                                            if all_connected and motor_running:
-                                                self.auto_homing_triggered = True
-                                                logging.info("BIT2 HOMING: Starting homing sequence...")
-                                                
-                                                # Motor homing
-                                                if self.motor_worker:
-                                                    self.motor_worker.send_command({'type': 'homing'})
-                                                    logging.info("BIT2 HOMING: Motor homing started")
-                                                
-                                                # Train homing
-                                                if self.train_worker:
-                                                    train_config = self.config.get('train', {})
-                                                    homing_config = train_config.get('homing', {})
-                                                    self.train_worker.send_command({
-                                                        'type': 'start_homing',
-                                                        'fast_velocity': homing_config.get('fast_velocity', -1000),
-                                                        'slow_velocity': homing_config.get('slow_velocity', -100),
-                                                        'current_threshold': homing_config.get('current_threshold', 1.0)
-                                                    })
-                                                    logging.info("BIT2 HOMING: Train homing started")
-                                        
-                                        # Bit2 ON: Start motor wave and train profile if homing done
-                                        elif motor_running and motor_homing_done and train_homing_done:
-                                            logging.info("BIT2 ON: Starting motor wave and train profile...")
-                                            
-                                            # Start motor wave
+
+                                    # 홈잉 명령 후 최소 3초 경과 필요 (드라이브의 이전 세션 홈잉 완료 비트가 남아 있을 수 있음)
+                                    homing_ready = (self.auto_homing_triggered and self.homing_trigger_time is not None
+                                                    and time.time() - self.homing_trigger_time >= 3.0
+                                                    and motor_homing_done and train_homing_done)
+
+                                    # auto_homing_enabled=False: bit2 triggers homing
+                                    if not self.auto_homing_enabled and not self.auto_homing_triggered:
+                                        all_connected = (self.motor_connected and self.train_connected and self.arduino_connected)
+                                        if all_connected and motor_running:
+                                            self.auto_homing_triggered = True
+                                            self.homing_trigger_time = time.time()
+                                            logging.info("BIT2 HOMING: Starting homing sequence...")
+
+                                            # Motor homing
                                             if self.motor_worker:
-                                                motor_cfg = self.config.get('motor', {})
-                                                wave_cfg = motor_cfg.get('wave', {})
-                                                try:
-                                                    self.motor_worker.send_command({
-                                                        'type': 'wave_start',
-                                                        'amplitude': wave_cfg.get('amplitude', 7.5),
-                                                        'frequency': wave_cfg.get('frequency', 0.5),
-                                                        'vel': wave_cfg.get('velocity', 60),
-                                                        'acc': wave_cfg.get('acceleration', 10000)
-                                                    })
-                                                    logging.info(f"BIT2: Motor wave started")
-                                                except Exception as e:
-                                                    logging.error(f"BIT2: Motor wave start failed: {e}")
-                                            
-                                            # Start train profile
+                                                self.motor_worker.send_command({'type': 'wave_stop'})
+                                                self.motor_worker.send_command({'type': 'homing'})
+                                                logging.info("BIT2 HOMING: Motor homing started")
+
+                                            # Train homing
                                             if self.train_worker:
-                                                train_cfg = self.config.get('train', {})
-                                                profile_cfg = train_cfg.get('profile', {})
-                                                try:
-                                                    self.train_worker.send_command({
-                                                        'type': 'start_profile',
-                                                        'velocity': profile_cfg.get('velocity', 4000),
-                                                        'a_velocity': profile_cfg.get('a_velocity', 2000),
-                                                        'accel': profile_cfg.get('acceleration', 10000),
-                                                        'hold_time': profile_cfg.get('hold_time', 10.0),
-                                                        'a_hold_time': profile_cfg.get('a_hold_time', 2.0),
-                                                        'stop_time': 1.0,
-                                                        'direction': 1
-                                                    })
-                                                    logging.info(f"BIT2: Train profile started")
-                                                except Exception as e:
-                                                    logging.error(f"BIT2: Train profile start failed: {e}")
-                                        else:
-                                            logging.warning("BIT2 ON: Waiting for homing to complete...")
-                                    else:
-                                        # Bit2 OFF: Stop motor wave and train profile
-                                        logging.info("BIT2 OFF: Stopping motor wave and train profile...")
-                                        
+                                                train_config = self.config.get('train', {})
+                                                homing_config = train_config.get('homing', {})
+                                                self.train_worker.send_command({
+                                                    'type': 'start_homing',
+                                                    'fast_velocity': homing_config.get('fast_velocity', -1000),
+                                                    'slow_velocity': homing_config.get('slow_velocity', -100),
+                                                    'current_threshold': homing_config.get('current_threshold', 1.0)
+                                                })
+                                                logging.info("BIT2 HOMING: Train homing started")
+
+                                    # Bit2 ON: Start motor wave and train profile if homing done
+                                    elif motor_running and homing_ready:
+                                        logging.info("BIT2 ON: Starting motor wave and train profile...")
+                                        self.sequence_running = True
+
+                                        # Start motor wave
                                         if self.motor_worker:
-                                            self.motor_worker.send_command({'type': 'wave_stop'})
-                                            logging.info("BIT2: Motor wave stopped")
-                                        
+                                            motor_cfg = self.config.get('motor', {})
+                                            wave_cfg = motor_cfg.get('wave', {})
+                                            try:
+                                                self.motor_worker.send_command({
+                                                    'type': 'wave_start',
+                                                    'amplitude': wave_cfg.get('amplitude', 7.5),
+                                                    'frequency': wave_cfg.get('frequency', 0.5),
+                                                    'vel': wave_cfg.get('velocity', 60),
+                                                    'acc': wave_cfg.get('acceleration', 10000),
+                                                    'start_angle': wave_cfg.get('start_angle'),
+                                                    'approach_vel': wave_cfg.get('approach_velocity')
+                                                })
+                                                logging.info(f"BIT2: Motor wave started")
+                                            except Exception as e:
+                                                logging.error(f"BIT2: Motor wave start failed: {e}")
+
+                                        # Start train profile
                                         if self.train_worker:
-                                            self.train_worker.send_command({'type': 'stop_profile'})
-                                            logging.info("BIT2: Train profile stopped")
+                                            train_cfg = self.config.get('train', {})
+                                            profile_cfg = train_cfg.get('profile', {})
+                                            try:
+                                                self.train_worker.send_command({
+                                                    'type': 'start_profile',
+                                                    'velocity': profile_cfg.get('velocity', 4000),
+                                                    'a_velocity': profile_cfg.get('a_velocity', 2000),
+                                                    'accel': profile_cfg.get('acceleration', 10000),
+                                                    'hold_time': profile_cfg.get('hold_time', 10.0),
+                                                    'a_hold_time': profile_cfg.get('a_hold_time', 2.0),
+                                                    'stop_time': 1.0,
+                                                    'direction': 1
+                                                })
+                                                logging.info(f"BIT2: Train profile started")
+                                            except Exception as e:
+                                                logging.error(f"BIT2: Train profile start failed: {e}")
+                                    elif time.time() - self.last_wait_log >= 10.0:
+                                        self.last_wait_log = time.time()
+                                        logging.warning(f"BIT2 ON: Waiting for homing to complete... "
+                                                        f"(motor_run={motor_running}, motor_homing_done={motor_homing_done}, "
+                                                        f"train_homing_done={train_homing_done}, homing_triggered={self.auto_homing_triggered})")
                         
                         # Update LED state
                         self.update_led_state()

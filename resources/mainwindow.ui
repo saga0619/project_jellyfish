@@ -451,7 +451,41 @@
               </property>
              </widget>
             </item>
-            <item row="4" column="0" colspan="2">
+            <item row="4" column="0">
+             <widget class="QLabel" name="label_wave_start">
+              <property name="text">
+               <string>Start angle (deg):</string>
+              </property>
+              <property name="toolTip">
+               <string>wave 시작 전에 이 각도로 이동합니다. 비워 두면 현재 위치에서 이어서 시작합니다.</string>
+              </property>
+             </widget>
+            </item>
+            <item row="4" column="1">
+             <widget class="QLineEdit" name="lineEdit_wave_start">
+              <property name="text">
+               <string>0.0</string>
+              </property>
+              <property name="placeholderText">
+               <string>비우면 현재 위치</string>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="0">
+             <widget class="QLabel" name="label_wave_approach">
+              <property name="text">
+               <string>Approach vel (rpm):</string>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="1">
+             <widget class="QLineEdit" name="lineEdit_wave_approach_vel">
+              <property name="text">
+               <string>30</string>
+              </property>
+             </widget>
+            </item>
+            <item row="6" column="0" colspan="2">
              <layout class="QHBoxLayout" name="horizontalLayout_wave_btn">
               <item>
                <widget class="QPushButton" name="pushButton_wave">
@@ -460,6 +494,16 @@
                 </property>
                 <property name="styleSheet">
                  <string notr="true">background-color: blue; color: white; font-weight: bold;</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QPushButton" name="pushButton_wave_save">
+                <property name="text">
+                 <string>SAVE TO CONFIG</string>
+                </property>
+                <property name="toolTip">
+                 <string>Wave 값을 config.yaml에 저장합니다 (headless 서비스는 재시작 후 적용)</string>
                 </property>
                </widget>
               </item>

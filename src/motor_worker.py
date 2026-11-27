@@ -10,6 +10,11 @@ RECONNECT_INTERVAL = 2.0   # s
 ERROR_LOG_INTERVAL = 5.0   # s, 통신 에러 로그 최소 간격 (로그 폭주 방지)
 
 
+APPROACH_TOLERANCE = 0.5   # deg, 시작 각도 도착 판정 오차
+APPROACH_SETTLE = 0.3      # s, 도착 후 안정 대기
+DEFAULT_APPROACH_VEL = 30  # rpm (모터축), 시작 각도로 이동할 때 속도
+
+
 def wave_phase_for_position(qdeg, amplitude):
     """
     현재 위치에서 wave가 이어지도록 시작 위상(rad)을 계산
@@ -22,7 +27,7 @@ def wave_phase_for_position(qdeg, amplitude):
     return math.acos(ratio)
 
 
-def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
+def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016, recording=None):
     """
     모터 제어 프로세스
     - 별도의 프로세스에서 실행되어 GIL 영향 없음
@@ -37,6 +42,10 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
         drv = Driver(port=port, baudrate=baudrate)
         drv.connect()
         logging.info(f"MotorWorker process connected on {port}")
+        from src.recorder import CsvRecorder
+        rec = CsvRecorder('wing', [
+            't', 'qdeg', 'qdot_cnt_s', 'torque', 'q_cnt', 'ready', 'run', 'error', 'homing',
+            'pr_status', 'wave_target_deg', 'connected'], recording)
     except Exception as e:
         logging.error(f"MotorWorker process connection failed: {e}")
         return
@@ -50,6 +59,15 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
     wave_frequency = 0.5
     wave_vel = 60
     wave_acc = 10000
+    wave_target = None      # 마지막으로 보낸 wave 목표 각도 (기록용)
+
+    # 시작 각도 이동(approach) 상태: 지정한 시작 각도로 먼저 이동한 뒤 wave 시작
+    approaching = False
+    approach_target = 0.0
+    approach_deadline = 0.0
+    approach_sent = False
+    approach_arrived_at = None
+    approach_vel = DEFAULT_APPROACH_VEL
 
     # 연결 상태
     connected = True
@@ -101,13 +119,37 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                         wave_frequency = cmd['frequency']
                         wave_vel = cmd['vel']
                         wave_acc = cmd['acc']
-                        wave_running = True
-                        # 정지했던 위치에서 이어서 시작 (0°로 급이동 방지)
-                        align_wave(time.perf_counter())
-                        logging.info(f"Wave motion started: {wave_frequency}Hz (20Hz update), {wave_amplitude}°")
+                        start_angle = cmd.get('start_angle')
+                        if start_angle is None:
+                            # 시작 각도 미지정: 정지했던 위치에서 이어서 시작 (0°로 급이동 방지)
+                            approaching = False
+                            wave_running = True
+                            align_wave(time.perf_counter())
+                            logging.info(f"Wave motion started: {wave_frequency}Hz, {wave_amplitude}°")
+                        else:
+                            # 시작 각도 지정: wave 궤적 범위(0 ~ 2*amplitude) 안으로 제한
+                            lo, hi = 0.0, 2.0 * wave_amplitude
+                            target = min(hi, max(lo, float(start_angle)))
+                            if target != float(start_angle):
+                                logging.warning(f"Wave start_angle {start_angle}° out of range [{lo}, {hi}], using {target}°")
+                            wave_running = False
+                            approaching = True
+                            approach_target = target
+                            approach_vel = int(cmd.get('approach_vel') or DEFAULT_APPROACH_VEL)
+                            approach_sent = False
+                            approach_arrived_at = None
+                            # 타임아웃: 거리 / 속도 기준 3배 + 10초 (velocity 단위 = 모터축 rpm)
+                            dist = abs(target - last_stat.get('qdeg', target))
+                            deg_per_s = approach_vel * 6.0 / 70.0
+                            approach_deadline = time.perf_counter() + 3.0 * dist / max(deg_per_s, 0.1) + 10.0
+                            logging.info(f"Wave approach: moving to start angle {target:.2f}° "
+                                         f"(from {last_stat.get('qdeg')}, vel={approach_vel})")
 
                     elif cmd_type == 'wave_stop':
                         wave_running = False
+                        if approaching:
+                            logging.info("Wave approach cancelled")
+                        approaching = False
                         logging.info("Wave motion stopped")
 
                 except Exception as e:
@@ -131,6 +173,8 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                             error_count = 0
                             if wave_running:
                                 align_wave(time.perf_counter())
+                            if approaching:
+                                approach_sent = False  # 시작 각도 이동 명령 다시 전송
                     except Exception as e:
                         logging.warning(f"MotorWorker reconnect failed: {e}")
 
@@ -141,6 +185,13 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                     last_stat = dict(st)
                     last_ok = time.perf_counter()
                     error_count = 0
+                    # CSV 기록 (poll 성공할 때마다)
+                    rec.write((f"{time.time():.4f}", f"{st.get('qdeg', 0):.4f}", st.get('qdot'),
+                               st.get('torque'), st.get('q'), int(st.get('ready', False)),
+                               int(st.get('run', False)), int(st.get('error', False)),
+                               int(st.get('homing', False)), st.get('pr_status_code'),
+                               f"{wave_target:.4f}" if (wave_running and wave_target is not None) else "",
+                               1))
                 except Exception as e:
                     error_count += 1
                     if now - last_error_log >= ERROR_LOG_INTERVAL:
@@ -159,7 +210,8 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                 status["time"] = now_rel
                 status["connected"] = connected
                 status["comm_errors"] = error_count
-                status["wave_running"] = wave_running
+                status["wave_running"] = wave_running or approaching
+                status["wave_approaching"] = approaching
 
                 # status_queue가 가득 차지 않도록 이전 상태 제거
                 while not status_queue.empty():
@@ -168,6 +220,42 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                     except:
                         break
                 status_queue.put(status)
+
+            # 시작 각도로 이동 → 도착하면 그 각도에서 wave 시작
+            if approaching and connected:
+                try:
+                    current_time = time.perf_counter()
+                    if not approach_sent:
+                        drv.move(approach_target, approach_vel, wave_acc, 0)
+                        wave_target = approach_target
+                        approach_sent = True
+                    qdeg = last_stat.get('qdeg')
+                    if qdeg is not None and abs(qdeg - approach_target) <= APPROACH_TOLERANCE:
+                        if approach_arrived_at is None:
+                            approach_arrived_at = current_time
+                        elif current_time - approach_arrived_at >= APPROACH_SETTLE:
+                            approaching = False
+                            wave_running = True
+                            # 궤적 위상을 시작 각도에 맞춤 (상승 구간에서 출발)
+                            wave_phase0 = wave_phase_for_position(approach_target, wave_amplitude)
+                            wave_start_time = current_time
+                            wave_last_update = 0.0
+                            logging.info(f"Wave motion started at {approach_target:.2f}° (qdeg={qdeg:.2f}): "
+                                         f"{wave_frequency}Hz, {wave_amplitude}°")
+                    else:
+                        approach_arrived_at = None
+                    if approaching and current_time >= approach_deadline:
+                        # 도착 못 함: 현재 위치에서 이어서 wave 시작
+                        approaching = False
+                        wave_running = True
+                        align_wave(current_time)
+                        logging.error(f"Wave approach timeout: target={approach_target:.2f}°, qdeg={qdeg}. "
+                                      f"Starting wave from current position")
+                except Exception as e:
+                    if now - last_error_log >= ERROR_LOG_INTERVAL:
+                        logging.error(f"Wave approach error: {e}")
+                        last_error_log = now
+                    approach_sent = False  # 재연결 후 다시 이동 명령
 
             # Wave motion 처리 (20Hz로 제한하여 poll() 속도 유지)
             if wave_running and connected:
@@ -179,6 +267,7 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
                         theta = wave_phase0 + 2 * math.pi * wave_frequency * elapsed_time
                         target_pos = wave_amplitude * (1 - math.cos(theta))
                         drv.move(target_pos, wave_vel, wave_acc, 0)
+                        wave_target = target_pos
                         wave_last_update = current_time
                 except Exception as e:
                     # 통신 에러는 위 poll 로직이 재연결 처리 → wave는 유지 (재연결 시 위치 재정렬)
@@ -194,6 +283,7 @@ def motor_worker_process(port, baudrate, cmd_queue, status_queue, tick=0.016):
             drv.client.close()
         except:
             pass
+        rec.close()
         logging.info("MotorWorker process stopped")
 
 
@@ -203,10 +293,11 @@ class MotorWorker:
     - multiprocessing으로 별도 프로세스에서 실행
     - Queue를 통한 명령/상태 통신
     """
-    def __init__(self, port, baudrate, tick=0.016):
+    def __init__(self, port, baudrate, tick=0.016, recording=None):
         self.port = port
         self.baudrate = baudrate
         self.tick = tick
+        self.recording = recording or {}
 
         # 프로세스 간 통신용 Queue
         self.cmd_queue = mp.Queue()
@@ -219,7 +310,7 @@ class MotorWorker:
         """워커 프로세스 시작"""
         self.process = mp.Process(
             target=motor_worker_process,
-            args=(self.port, self.baudrate, self.cmd_queue, self.status_queue, self.tick),
+            args=(self.port, self.baudrate, self.cmd_queue, self.status_queue, self.tick, self.recording),
             daemon=True
         )
         self.process.start()

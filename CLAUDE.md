@@ -37,7 +37,7 @@ Three layers:
 
 The orchestrator forwards `switch_states` from Arduino to the train every loop (`update_switch_status`), and the train state machine depends on it:
 - bit0 / bit1: rail-end limit switches. The rail is a steep incline (60-70°); bit0 is the bottom and +direction goes **up**. Train homing switches from FAST to SLOW on bit0. If `start_profile` arrives when bit0 is not set, the worker first returns the train to the bottom (`RETURN_*` phases) and then starts the profile. With `protection.auto_recover: false`, it rejects the command instead. Profile phases (`ACCEL1 → A_HOLD → ACCEL2 → HOLD → DECEL1 → A_HOLD2 → DECEL2 → STOP → …`, repeating with direction reversal) move to DECEL2 early when the switch at the travel end is hit.
-- bit2: system run trigger. Rising edge → motor homing, then motor wave + train profile. Falling edge → `wave_stop` + `stop_profile`.
+- bit2: system run signal, checked by level in headless mode. While bit2 is ON and the sequence hasn't started, the wave and train profile start once auto-homing has run in this session, at least 3 s after the homing command (the drive's homing-done bit can be stale from a previous run), and both homings are done. bit2 going OFF → `wave_stop` + `stop_profile`. The GUI still uses the older edge-triggered logic.
 
 ### Train protection
 
@@ -52,10 +52,24 @@ The motor is a CubeMars AK80-9 KV100 with a V2.1 driver board (about 10.3 A rate
 
 ### Wing motor worker
 
-- **Smooth wave restart:** `wave_start` sets the starting phase from the current `qdeg`, so a restart continues from where the wing stopped instead of jumping to 0°.
+- **Wave start angle:** when `wave_start` includes `start_angle` (from `motor.wave.start_angle` in config), the worker first moves to that angle as one PR move at `approach_vel`. Then it starts the wave with its phase set so the trajectory begins there, on the rising side. During the move, status shows `wave_approaching: True`. If the wing hasn't arrived by the timeout, the wave starts from the current position. When `start_angle` is absent or `null`, the wave continues from the current `qdeg` instead of jumping to 0°.
 - **Auto-reconnect:** if no poll has succeeded for `DISCONNECT_TIMEOUT`, the worker reports `connected: False` and keeps reopening the Modbus client. Error logs are throttled. After reconnecting, the wave realigns to the current position.
 - **Do not set `run` to False on disconnect.** `main.py` treats a `run` True→False transition as "RUN switch off" and calls `sys.exit(0)`. Exit code 0 means systemd's `Restart=on-failure` does not restart the service.
 - **First status:** status is pushed only after the first successful poll, because the connect checks in `main.py` treat an empty status as "not connected".
+
+### Data recording (debug)
+
+`src/recorder.py` (`CsvRecorder`) writes CSVs to `recordings/` (gitignored) when `recording.enabled` is true:
+- `train_*.csv`: every train loop tick (~267 Hz in practice)
+- `wing_*.csv`: every successful Modbus poll (~6 Hz)
+
+Both use epoch `t`, so they can be lined up against each other. Files rotate every hour and the oldest are deleted once the directory passes `max_total_mb`. `train.debug_log` adds a 1 s `[DEBUG]` journal line while the train moves.
+
+Wing `qdot` (register 0x0B06) is in **motor rpm**, not cnt/s, despite the CSV column name. The GUI's °/s conversion for it is wrong.
+
+### Train timing caveat
+
+Profile ramps add `accel * tick` per loop. The loop actually runs at about 267 Hz, not 400, so ramps take about 1.5× longer than nominal. `profile.down_accel1` (descent ACCEL1 only) is the exception: it uses real elapsed time. Hold times are wall-clock. At 3650 ERPM the output shaft turns about 115.9°/s, so one second of `hold_time` moves the top of travel by about 116° of integrated position.
 
 ### Config
 

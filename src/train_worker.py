@@ -36,7 +36,7 @@ def _load_protection(train_config):
     return prot
 
 
-def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025, train_config=None):
+def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025, train_config=None, recording=None):
     """
     Train 모터 제어 프로세스 (400Hz)
     - CAN 기반 AK809 모터
@@ -48,6 +48,8 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
     prot = _load_protection(train_config)
     homing_cfg = dict(DEFAULT_HOMING)
     homing_cfg.update((train_config or {}).get('homing') or {})
+    # 하강(direction<0) ACCEL1 전용 가속도 [ERPM/s, 실제 시간 기준]. None이면 기존(accel*0.3, 틱 기준)
+    down_accel1 = ((train_config or {}).get('profile') or {}).get('down_accel1')
 
     try:
         motor = AK809Motor(channel=channel, motor_id=motor_id)
@@ -58,6 +60,10 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
             motor.recv_once(0.005)
         logging.info("Train motor status receiving started")
         logging.info(f"Train protection: {prot}")
+        from src.recorder import CsvRecorder
+        rec = CsvRecorder('train', [
+            't', 'mode', 'v_cmd', 'vel_erpm', 'cur_a', 'temp_c', 'err',
+            'pos_raw', 'pos_int_deg', 'dir', 'switch', 'recov'], recording)
     except Exception as e:
         logging.error(f"TrainWorker process connection failed: {e}")
         return
@@ -104,11 +110,18 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
     over_since = None      # sustained_current 초과 시작 시각
     fault = None           # 온도 보호 등으로 정지된 경우 사유 (자동 복구 안 함)
 
-    # 구간별 전류 통계 (로그용)
+    # 구간별 전류/속도 통계 (로그용)
     stat_mode = None
     stat_peak = 0.0
     stat_sum = 0.0
+    stat_vel_peak = 0.0
+    stat_vel_sum = 0.0
     stat_n = 0
+
+    # 디버그용 주기적 상태 로그 (config train.debug_log: true일 때만, 움직이는 동안만)
+    debug_log = bool((train_config or {}).get('debug_log', False))
+    log_interval = (train_config or {}).get('debug_log_interval', 1.0)
+    last_status_log = 0.0
 
     def low_end():
         return (switch_status & BIT_LOW_END) != 0
@@ -157,9 +170,10 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
     t0 = time.perf_counter()
     logging.info(f"TrainWorker process started with tick={tick:.4f}s (~{1/tick:.1f}Hz)")
 
+    t_now = time.perf_counter()
     try:
         while True:
-            t_now = time.perf_counter()
+            t_prev, t_now = t_now, time.perf_counter()
 
             # 명령 처리 (non-blocking)
             while not cmd_queue.empty():
@@ -314,7 +328,11 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
             elif profile_running:
                 if phase == "ACCEL1":
                     # 0 → A Target V
-                    v_cmd += accel * 0.3 * tick
+                    if direction < 0 and down_accel1:
+                        # 하강 가속: 저속 구간에서 걸림(stick-slip)이 생겨 빠르게 통과 (실제 경과 시간 기준)
+                        v_cmd += down_accel1 * min(t_now - t_prev, 0.05)
+                    else:
+                        v_cmd += accel * 0.3 * tick
                     if v_cmd >= v_a_target:
                         v_cmd = v_a_target
                         phase = "A_HOLD"
@@ -415,14 +433,29 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
 
                 cur_abs = abs(cur)
 
-                # 구간별 전류 통계 로그 (구간이 바뀔 때 직전 구간의 최대/평균 전류 출력)
+                vel_abs = abs(vel)
+
+                # 구간별 통계 로그 (구간이 바뀔 때 직전 구간의 최대/평균 전류·실측 속도 출력)
                 if mode != stat_mode:
                     if stat_mode is not None and stat_n > 0 and stat_mode not in ("IDLE", "FAULT"):
-                        logging.info(f"Current [{stat_mode}]: peak={stat_peak:.2f}A, avg={stat_sum / stat_n:.2f}A, temp={temp}°C")
+                        logging.info(f"Current [{stat_mode}]: peak={stat_peak:.2f}A, avg={stat_sum / stat_n:.2f}A, "
+                                     f"vel peak={stat_vel_peak:.0f} avg={stat_vel_sum / stat_n:.0f} ERPM, temp={temp}°C")
                     stat_mode, stat_peak, stat_sum, stat_n = mode, 0.0, 0.0, 0
+                    stat_vel_peak, stat_vel_sum = 0.0, 0.0
                 stat_peak = max(stat_peak, cur_abs)
                 stat_sum += cur_abs
+                stat_vel_peak = max(stat_vel_peak, vel_abs)
+                stat_vel_sum += vel_abs
                 stat_n += 1
+
+                # 디버그용 주기적 상태 로그 (움직이는 동안만)
+                if (debug_log and log_interval and mode not in ("IDLE", "FAULT")
+                        and t_now - last_status_log >= log_interval):
+                    last_status_log = t_now
+                    cmd_str = f" (cmd {direction * v_cmd:+.0f})" if profile_running else ""
+                    logging.info(f"[DEBUG] Train [{mode}] vel={vel:+.0f} ERPM{cmd_str}, cur={cur:+.2f}A, "
+                                 f"temp={temp}°C, pos={pos_int:+.1f}°, dir={direction:+d}, "
+                                 f"sw=0b{switch_status:03b}, recov={recovery_count}")
 
                 # 과전류/과온 보호
                 # - 즉시 기준: 모든 동작에서 적용
@@ -500,6 +533,12 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
                         break
 
                 status_queue.put(status)
+
+                # CSV 기록 (매 틱)
+                rec.write((f"{time.time():.4f}", mode,
+                           f"{direction * v_cmd:.1f}" if profile_running else "0",
+                           vel, f"{cur:.2f}", temp, err, f"{pos_raw:.1f}", f"{pos_int:.2f}",
+                           direction, switch_status, recovery_count))
             except Exception as e:
                 logging.error(f"TrainWorker status error: {e}")
 
@@ -512,6 +551,7 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
             motor.close()
         except:
             pass
+        rec.close()
         logging.info("TrainWorker process stopped")
 
 
@@ -522,11 +562,12 @@ class TrainWorker:
     - Queue를 통한 명령/상태 통신
     - train_config: config.yaml의 train 섹션 (protection, homing 값 사용)
     """
-    def __init__(self, channel="can0", motor_id=104, tick=0.0025, train_config=None):
+    def __init__(self, channel="can0", motor_id=104, tick=0.0025, train_config=None, recording=None):
         self.channel = channel
         self.motor_id = motor_id
         self.tick = tick
         self.train_config = train_config or {}
+        self.recording = recording or {}
 
         # 프로세스 간 통신용 Queue
         self.cmd_queue = mp.Queue()
@@ -539,7 +580,7 @@ class TrainWorker:
         """워커 프로세스 시작"""
         self.process = mp.Process(
             target=train_worker_process,
-            args=(self.channel, self.motor_id, self.cmd_queue, self.status_queue, self.tick, self.train_config),
+            args=(self.channel, self.motor_id, self.cmd_queue, self.status_queue, self.tick, self.train_config, self.recording),
             daemon=True
         )
         self.process.start()
