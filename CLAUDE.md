@@ -39,6 +39,8 @@ The orchestrator forwards `switch_states` from Arduino to the train every loop (
 - bit0 / bit1: rail-end limit switches. The rail is a steep incline (60-70°); bit0 is the bottom and +direction goes **up**. Train homing switches from FAST to SLOW on bit0. If `start_profile` arrives when bit0 is not set, the worker first returns the train to the bottom (`RETURN_*` phases) and then starts the profile. With `protection.auto_recover: false`, it rejects the command instead. Profile phases (`ACCEL1 → A_HOLD → ACCEL2 → HOLD → DECEL1 → A_HOLD2 → DECEL2 → STOP → …`, repeating with direction reversal) move to DECEL2 early when the switch at the travel end is hit.
 - bit2: system run signal, checked by level in headless mode. While bit2 is ON and the sequence hasn't started, the wave and train profile start once auto-homing has run in this session, at least 3 s after the homing command (the drive's homing-done bit can be stale from a previous run), and both homings are done. bit2 going OFF → `wave_stop` + `stop_profile`. The GUI still uses the older edge-triggered logic.
 
+**Stop behavior is intentional:** after `stop_profile` (bit2 OFF), the worker sends velocity 0 once and then nothing. The AK motor releases (current 0), and the train coasts down the incline under gravity into a damper at the bottom. Do not add a continuous velocity-0 hold in IDLE.
+
 ### Train protection
 
 Train protection runs inside the worker process and reads `train.protection` in `config.yaml`:
@@ -66,6 +68,10 @@ The motor is a CubeMars AK80-9 KV100 with a V2.1 driver board (about 10.3 A rate
 Both use epoch `t`, so they can be lined up against each other. Files rotate every hour and the oldest are deleted once the directory passes `max_total_mb`. `train.debug_log` adds a 1 s `[DEBUG]` journal line while the train moves.
 
 Wing `qdot` (register 0x0B06) is in **motor rpm**, not cnt/s, despite the CSV column name. The GUI's °/s conversion for it is wrong.
+
+### Torque descent start
+
+When `profile.torque_descent.enabled` is set, the top reversal (STOP → going down) runs a `TORQUE_DOWN` phase instead of the velocity ACCEL1. The worker sends `send_current_a` (servo-mode current command, CAN id `1<<8 | motor_id`, int32 mA). The current starts at the holding current averaged over the top STOP and ramps down at `ramp_rate` to `min_current`, so gravity starts the descent. Once the downward speed reaches `a_velocity`, control switches to A_HOLD (velocity). If that speed isn't reached by `timeout`, or the train moves up instead, control falls back to ACCEL1 (velocity) from the current speed. **Min-velocity guard:** once the train has passed `min_velocity`, a drop back below it (a snag) switches to velocity control right away. ACCEL1 then starts from `v_cmd = min_velocity`, so the command never goes back toward 0. The CSV `i_cmd` column records the current command during this phase.
 
 ### Train timing caveat
 

@@ -23,6 +23,10 @@ DEFAULT_HOMING = {
     'fast_velocity': -1000,
     'slow_velocity': -100,
     'current_threshold': 1.0,
+    # FAST 단계 걸림 판정: 이 전류 이상이 stall_time 동안 지속되면 정지
+    # (레일 중간 턱을 지날 때 ~5.3A 순간 튐이 있어 순간값으로 판단하면 안 됨)
+    'fast_stall_current': 8.0,
+    'fast_stall_time': 0.5,
 }
 
 
@@ -50,6 +54,15 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
     homing_cfg.update((train_config or {}).get('homing') or {})
     # 하강(direction<0) ACCEL1 전용 가속도 [ERPM/s, 실제 시간 기준]. None이면 기존(accel*0.3, 틱 기준)
     down_accel1 = ((train_config or {}).get('profile') or {}).get('down_accel1')
+    # 하강 시작 토크 모드: 천장 정지 유지 전류에서 전류를 줄여 중력으로 자연스럽게 내려가게 하고,
+    # 목표 속도(a_velocity)에 도달하면 속도 제어(A_HOLD)로 전환
+    td = dict({'enabled': False, 'ramp_rate': 1.0, 'min_current': 0.0, 'timeout': 8.0, 'min_velocity': 150},
+              **(((train_config or {}).get('profile') or {}).get('torque_descent') or {}))
+    i_cmd = None            # 토크 모드 전류 명령 (기록용, 속도 모드면 None)
+    td_i_start = 0.0
+    td_moving = False       # 토크 하강 중 최저 속도 이상으로 움직이기 시작했는지
+    stop_cur_sum = 0.0      # 천장 STOP 동안 유지 전류 평균 계산용
+    stop_cur_n = 0
 
     try:
         motor = AK809Motor(channel=channel, motor_id=motor_id)
@@ -63,7 +76,7 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
         from src.recorder import CsvRecorder
         rec = CsvRecorder('train', [
             't', 'mode', 'v_cmd', 'vel_erpm', 'cur_a', 'temp_c', 'err',
-            'pos_raw', 'pos_int_deg', 'dir', 'switch', 'recov'], recording)
+            'pos_raw', 'pos_int_deg', 'dir', 'switch', 'recov', 'i_cmd'], recording)
     except Exception as e:
         logging.error(f"TrainWorker process connection failed: {e}")
         return
@@ -74,6 +87,7 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
     homing_fast_velocity = homing_cfg['fast_velocity']  # ERPM
     homing_slow_velocity = homing_cfg['slow_velocity']  # ERPM
     homing_current_threshold = homing_cfg['current_threshold']  # A
+    fast_over_since = None  # FAST 단계 걸림 전류 초과 시작 시각
 
     # 하단 복귀(자동 복구) 상태
     # homing 로직을 재사용하며, 완료되면 pending_profile로 profile을 시작한다
@@ -157,7 +171,12 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
         returning = True
         homing_running = True
         homing_phase = "FAST"
+        reset_fast_timer()
         logging.warning(f"Train returning to low end ({reason}), profile will restart after return")
+
+    def reset_fast_timer():
+        nonlocal fast_over_since
+        fast_over_since = None
 
     def cancel_return():
         nonlocal returning, pending_profile, recover_wait_until
@@ -201,6 +220,7 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
 
                         homing_running = True
                         homing_phase = "FAST"
+                        fast_over_since = None
                         logging.info(f"Homing started: fast={homing_fast_velocity}, slow={homing_slow_velocity}, threshold={homing_current_threshold}A")
 
                     elif cmd_type == 'stop_homing':
@@ -282,16 +302,25 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
                         homing_phase = "SLOW"
                         logging.info(f"Homing phase: FAST → SLOW (low end switch detected)")
                     else:
-                        if abs(cur) >= 5.0:
-                            # 스위치 전에 전류가 크게 오름 (걸림/장애물 가능성)
+                        stall_i = homing_cfg['fast_stall_current']
+                        if abs(cur) >= stall_i:
+                            if fast_over_since is None:
+                                fast_over_since = t_now
+                        else:
+                            fast_over_since = None
+                        if fast_over_since is not None and t_now - fast_over_since >= homing_cfg['fast_stall_time']:
+                            # 스위치 전에 높은 전류가 지속됨 (걸림/장애물)
+                            fast_over_since = None
                             motor.stop()
                             homing_running = False
                             if returning:
-                                logging.error(f"Return to low end aborted: Current={cur:.2f}A >= 5.0A before low end switch")
+                                logging.error(f"Return to low end aborted: Current={cur:.2f}A >= {stall_i}A "
+                                              f"for {homing_cfg['fast_stall_time']}s before low end switch")
                                 cancel_return()
                             else:
                                 motor.reset_integrated_position()
-                                logging.warning(f"Homing ended in FAST phase: Current={cur:.2f}A >= 5.0A before low end switch, Position reset to 0")
+                                logging.warning(f"Homing ended in FAST phase: Current={cur:.2f}A >= {stall_i}A "
+                                                f"for {homing_cfg['fast_stall_time']}s before low end switch, Position reset to 0")
                         else:
                             motor.send_velocity_erpm(homing_fast_velocity)
 
@@ -405,14 +434,63 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
                         logging.info("Phase: DECEL2 → STOP")
 
                 elif phase == "STOP":
+                    # 천장(위로 가던 중 정지)에서 버티는 전류 측정
+                    if direction > 0:
+                        stop_cur_sum += motor.current_a
+                        stop_cur_n += 1
                     if t_now - t_phase_start >= stop_time:
-                        phase = "ACCEL1"
                         v_cmd = 0
                         direction *= -1  # 방향 반전
-                        logging.info(f"Phase: STOP → ACCEL1 (direction={direction})")
+                        if direction < 0 and td['enabled'] and stop_cur_n > 0:
+                            # 하강 시작: 토크 모드
+                            td_i_start = stop_cur_sum / stop_cur_n
+                            i_cmd = td_i_start
+                            td_moving = False
+                            phase = "TORQUE_DOWN"
+                            t_phase_start = t_now
+                            logging.info(f"Phase: STOP → TORQUE_DOWN (hold current {td_i_start:.2f}A, "
+                                         f"ramp {td['ramp_rate']}A/s to {td['min_current']}A)")
+                        else:
+                            phase = "ACCEL1"
+                            logging.info(f"Phase: STOP → ACCEL1 (direction={direction})")
+                        stop_cur_sum, stop_cur_n = 0.0, 0
+
+                elif phase == "TORQUE_DOWN":
+                    # 유지 전류에서 천천히 줄여 중력으로 하강 시작
+                    elapsed = t_now - t_phase_start
+                    i_cmd = max(td['min_current'], td_i_start - td['ramp_rate'] * elapsed)
+                    speed_down = -motor.velocity_erpm  # 하강 속도 (양수)
+                    v_min = td['min_velocity']
+                    if not td_moving and speed_down >= v_min:
+                        td_moving = True
+                    if speed_down >= v_a_target:
+                        # 목표 속도 도달 → 속도 제어로 전환
+                        phase = "A_HOLD"
+                        v_cmd = v_a_target
+                        t_phase_start = t_now
+                        i_cmd = None
+                        logging.info(f"Phase: TORQUE_DOWN → A_HOLD after {elapsed:.2f}s (v={-speed_down:.0f})")
+                    elif td_moving and speed_down < v_min:
+                        # 최저 속도 감시: 움직이던 기차가 느려짐(걸림) → 즉시 속도 제어, 최저 속도 이상 명령
+                        phase = "ACCEL1"
+                        v_cmd = float(v_min)
+                        i_cmd = None
+                        logging.warning(f"Phase: TORQUE_DOWN → ACCEL1 (min velocity guard: v={-speed_down:.0f} "
+                                        f"< {v_min} ERPM after {elapsed:.2f}s, holding >= {v_min})")
+                    elif elapsed >= td['timeout'] or speed_down < -200:
+                        # 내려가지 않거나 위로 움직임 → 기존 속도 가속으로 전환
+                        phase = "ACCEL1"
+                        v_cmd = max(0.0, float(speed_down))
+                        i_cmd = None
+                        logging.warning(f"Phase: TORQUE_DOWN → ACCEL1 fallback after {elapsed:.2f}s "
+                                        f"(v={-speed_down:.0f}, i_cmd={max(td['min_current'], td_i_start - td['ramp_rate'] * elapsed):.2f}A)")
 
                 # 명령 전송
-                motor.send_velocity_erpm(direction * v_cmd)
+                if phase == "TORQUE_DOWN":
+                    motor.send_current_a(i_cmd)
+                else:
+                    i_cmd = None
+                    motor.send_velocity_erpm(direction * v_cmd)
 
             # 상태 수신
             try:
@@ -538,7 +616,8 @@ def train_worker_process(channel, motor_id, cmd_queue, status_queue, tick=0.0025
                 rec.write((f"{time.time():.4f}", mode,
                            f"{direction * v_cmd:.1f}" if profile_running else "0",
                            vel, f"{cur:.2f}", temp, err, f"{pos_raw:.1f}", f"{pos_int:.2f}",
-                           direction, switch_status, recovery_count))
+                           direction, switch_status, recovery_count,
+                           f"{i_cmd:.3f}" if (profile_running and i_cmd is not None) else ""))
             except Exception as e:
                 logging.error(f"TrainWorker status error: {e}")
 

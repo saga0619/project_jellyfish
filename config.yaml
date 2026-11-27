@@ -51,13 +51,21 @@ train:
     fast_velocity: -1000  # ERPM (빠른 homing 속도)
     slow_velocity: -400   # ERPM (느린 homing 속도 - 스위치 후)
     current_threshold: 1.2  # A (전류 임계값)
+    fast_stall_current: 8.0  # A, FAST 단계 걸림 판정 전류 (레일 중간 턱 순간 튐 ~5.3A보다 높게)
+    fast_stall_time: 0.5     # s, 이 시간 이상 지속될 때만 걸림으로 판정
   
   # Velocity Profile Parameters
   profile:
     velocity: 3650  # ERPM (Target V)
     a_velocity: 1000  # ERPM (A Target V - 양 끝 목표 속도)
     acceleration: 400  # ERPM/s
-    down_accel1: 400  # ERPM/s, 하강 시작 가속(0 → a_velocity)만 별도 지정 (걸림 소리 완화). null이면 기존 방식
+    down_accel1: 50  # ERPM/s (실제 시간 기준), 하강 시작 가속(0 → a_velocity). 기존 방식은 실측 약 80 ERPM/s. null이면 기존 방식(acceleration × 0.3, 틱 기준)
+    torque_descent:          # 하강 시작을 토크(전류) 제어로: 천장 유지 전류에서 줄여 중력으로 자연스럽게 출발
+      enabled: false
+      ramp_rate: 1.0         # A/s, 유지 전류에서 줄여 나가는 속도
+      min_current: 0.0       # A, 최소 전류 (0 = 모터 힘 없이 중력만)
+      timeout: 8.0           # s, 이 시간 안에 a_velocity 미도달 시 기존 속도 가속(ACCEL1)으로 전환
+      min_velocity: 150      # ERPM, 최저 속도 감시: 움직이기 시작한 뒤 이 속도 아래로 떨어지면 즉시 속도 제어로 전환해 멈추지 않게 함
     hold_time: 69.0  # seconds (Target V 유지 시간). 천장 근처 걸림 구간(적분 위치 ~12,190~12,500°) 진입 방지 (88초면 진입)
     a_hold_time: 5.0  # seconds (A Target V 유지 시간)
     stop_time: 1.0  # seconds
@@ -76,7 +84,7 @@ arduino:
 
 # Data Recording (디버깅용 CSV 기록: train 매 틱(400Hz), wing 매 poll)
 recording:
-  enabled: true
+  enabled: false
   dir: "recordings"     # 프로젝트 루트 기준
   rotate_minutes: 60    # 파일 교체 주기
   max_total_mb: 5000    # 디렉토리 총 용량 한도 (초과 시 오래된 파일 삭제)

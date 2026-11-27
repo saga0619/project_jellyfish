@@ -32,6 +32,19 @@ class AK809Motor:
         self.bus.send(msg)
 
     # ------------------------------------------------------------------
+    def send_current_a(self, current_a):
+        """전류(토크) 명령 [A] - servo mode CAN_PACKET_SET_CURRENT (id = 1<<8 | motor_id, int32 mA)"""
+        cur_int = int(current_a * 1000)
+        can_id = (1 << 8) | self.motor_id
+        data = [
+            (cur_int >> 24) & 0xFF, (cur_int >> 16) & 0xFF,
+            (cur_int >> 8) & 0xFF, cur_int & 0xFF,
+            0, 0, 0, 0
+        ]
+        msg = can.Message(arbitration_id=can_id, data=data, is_extended_id=True)
+        self.bus.send(msg)
+
+    # ------------------------------------------------------------------
     def update_status(self, msg):
         """CAN 수신 메시지를 해석해 모터 상태 업데이트 + 속도 적분 위치 계산"""
         if (msg.arbitration_id & 0xFF) != self.motor_id:

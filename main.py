@@ -10,6 +10,7 @@ import pathlib
 import yaml
 import argparse
 import os
+import threading
 from PyQt5 import QtWidgets, uic
 from PyQt5.QtCore import QTimer
 
@@ -40,6 +41,36 @@ def load_config(config_path='config.yaml'):
             'train': {'channel': 'can0', 'motor_id': 104},
             'arduino': {'port': '/dev/ttyARDUINO', 'baudrate': 115200}
         }
+
+
+def stop_worker(worker):
+    """재연결 전에 이전 워커(프로세스/스레드)를 정리. None이면 무시"""
+    if worker is None:
+        return
+    try:
+        worker.stop()
+    except Exception as e:
+        logging.warning(f"Failed to stop previous worker: {e}")
+    if isinstance(worker, threading.Thread):
+        try:
+            worker.join(timeout=1.0)
+        except RuntimeError:
+            pass  # 시작되지 않은 스레드
+        try:
+            worker.disconnect()
+        except Exception:
+            pass
+
+
+def wait_status(worker, timeout=2.0):
+    """워커의 첫 상태가 올 때까지 최대 timeout초 대기, 상태(dict) 반환 (없으면 {})"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = worker.get_status()
+        if st:
+            return st
+        time.sleep(0.05)
+    return {}
 
 
 def save_wave_config(values, config_path='config.yaml'):
@@ -306,11 +337,12 @@ class MainWindow(QtWidgets.QMainWindow):
             baudrate = motor_config.get('baudrate', 38400)
             tick = motor_config.get('tick', 0.016)
             
+            stop_worker(self.motor_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
             self.motor_worker.start()
             
             # 연결 확인을 위해 잠시 대기 후 상태 체크
-            time.sleep(0.1)
+            wait_status(self.motor_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
             status = self.motor_worker.get_status()
             
             if status and 'ready' in status:
@@ -349,12 +381,13 @@ class MainWindow(QtWidgets.QMainWindow):
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
+            stop_worker(self.train_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
             self.train_worker.start()
             
             # Train은 CAN 메시지를 받으면 연결된 것으로 확인
             # 잠시 대기 후 상태 메시지 수신 확인
-            time.sleep(0.5)
+            wait_status(self.train_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
             train_st = self.train_worker.get_status()
             
             if train_st and 'velocity' in train_st:
@@ -390,6 +423,7 @@ class MainWindow(QtWidgets.QMainWindow):
             baudrate = arduino_config.get('baudrate', 115200)
             tick = arduino_config.get('tick', 0.01)
             
+            stop_worker(self.arduino_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.arduino_worker = ArduinoWorker(port=port, baudrate=baudrate, tick=tick)
             
             # 연결 시도
@@ -1214,9 +1248,10 @@ class CoreWorker:
             baudrate = motor_config.get('baudrate', 38400)
             tick = motor_config.get('tick', 0.016)
             
+            stop_worker(self.motor_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
             self.motor_worker.start()
-            time.sleep(0.1)
+            wait_status(self.motor_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
             
             if self.motor_worker.get_status():
                 self.motor_connected = True
@@ -1241,9 +1276,10 @@ class CoreWorker:
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
+            stop_worker(self.train_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
             self.train_worker.start()
-            time.sleep(0.5)
+            wait_status(self.train_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
             
             if self.train_worker.get_status():
                 self.train_connected = True
@@ -1268,6 +1304,7 @@ class CoreWorker:
             baudrate = arduino_config.get('baudrate', 115200)
             tick = arduino_config.get('tick', 0.01)
             
+            stop_worker(self.arduino_worker)  # 이전 워커가 남아 있으면 먼저 정리
             self.arduino_worker = ArduinoWorker(port=port, baudrate=baudrate, tick=tick)
             if self.arduino_worker.connect():
                 self.arduino_worker.start()
@@ -1529,9 +1566,10 @@ def main():
                     baudrate = motor_config.get('baudrate', 38400)
                     tick = motor_config.get('tick', 0.016)
                     
+                    stop_worker(self.motor_worker)  # 이전 워커가 남아 있으면 먼저 정리
                     self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
                     self.motor_worker.start()
-                    time.sleep(0.1)
+                    wait_status(self.motor_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
                     
                     if self.motor_worker.get_status():
                         self.motor_connected = True
@@ -1546,9 +1584,10 @@ def main():
                     motor_id = train_config.get('motor_id', 104)
                     tick = train_config.get('tick', 0.0025)
                     
+                    stop_worker(self.train_worker)  # 이전 워커가 남아 있으면 먼저 정리
                     self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
                     self.train_worker.start()
-                    time.sleep(0.5)
+                    wait_status(self.train_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
                     
                     if self.train_worker.get_status():
                         self.train_connected = True
@@ -1563,6 +1602,7 @@ def main():
                     baudrate = arduino_config.get('baudrate', 115200)
                     tick = arduino_config.get('tick', 0.01)
                     
+                    stop_worker(self.arduino_worker)  # 이전 워커가 남아 있으면 먼저 정리
                     self.arduino_worker = ArduinoWorker(port=port, baudrate=baudrate, tick=tick)
                     if self.arduino_worker.connect():
                         self.arduino_worker.start()
@@ -1696,9 +1736,10 @@ def main():
                         baudrate = motor_config.get('baudrate', 38400)
                         tick = motor_config.get('tick', 0.016)
                         
+                        stop_worker(self.motor_worker)  # 이전 워커가 남아 있으면 먼저 정리
                         self.motor_worker = MotorWorker(port, baudrate, tick, recording=self.config.get('recording'))
                         self.motor_worker.start()
-                        time.sleep(0.1)
+                        wait_status(self.motor_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
                         
                         if self.motor_worker.get_status():
                             self.motor_connected = True
@@ -1715,9 +1756,10 @@ def main():
                         motor_id = train_config.get('motor_id', 104)
                         tick = train_config.get('tick', 0.0025)
                         
+                        stop_worker(self.train_worker)  # 이전 워커가 남아 있으면 먼저 정리
                         self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config, recording=self.config.get('recording'))
                         self.train_worker.start()
-                        time.sleep(0.5)
+                        wait_status(self.train_worker, 2.0)  # 첫 상태 수신까지 최대 2초 대기 (고정 대기 시 중복 워커 생성 방지)
                         
                         if self.train_worker.get_status():
                             self.train_connected = True
@@ -1734,6 +1776,7 @@ def main():
                         baudrate = arduino_config.get('baudrate', 115200)
                         tick = arduino_config.get('tick', 0.01)
                         
+                        stop_worker(self.arduino_worker)  # 이전 워커가 남아 있으면 먼저 정리
                         self.arduino_worker = ArduinoWorker(port=port, baudrate=baudrate, tick=tick)
                         if self.arduino_worker.connect():
                             self.arduino_worker.start()
