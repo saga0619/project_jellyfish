@@ -117,7 +117,8 @@ def main():
         train = TrainWorker(
             channel=train_cfg['channel'],
             motor_id=train_cfg['motor_id'],
-            tick=train_cfg.get('tick', 0.0025)
+            tick=train_cfg.get('tick', 0.0025),
+            train_config=train_cfg
         )
         train.start()
         logging.info("Train connected")

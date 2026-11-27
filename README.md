@@ -15,7 +15,7 @@ project_jellyfish/
 │   ├── train_worker.py    # Train worker (400Hz)
 │   └── arduino_worker.py  # Arduino worker (100Hz)
 ├── config.yaml         # 설정 파일
-├── main_gui.py         # GUI 모드
+├── main.py             # GUI 모드 (--headless: Headless 모드, systemd 서비스)
 └── run_headless.py     # Headless 모드
 ```
 
@@ -24,7 +24,7 @@ project_jellyfish/
 ### 의존성
 
 ```bash
-pip install PyQt5 PyYAML pyserial python-can
+pip install PyQt5 PyYAML pyserial python-can "pymodbus>=3.8"
 ```
 
 ### udev 규칙 (Linux)
@@ -116,7 +116,7 @@ arduino:
 개발 및 모니터링에 적합합니다.
 
 ```bash
-./main_gui.py
+python3 main.py            # 자동 홈잉 없이 실행: python3 main.py --no-homing
 ```
 
 **기능:**

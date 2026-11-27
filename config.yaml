@@ -31,7 +31,16 @@ train:
   channel: "can0"
   motor_id: 104
   tick: 0.0025  # 400Hz
-  max_current: 10.0  # Amps
+
+  # Protection (AK80-9 KV100, V2.1 board: rated ~10.3A, peak ~22.3A)
+  protection:
+    sustained_current: 10.0  # A, 이 값 이상이 sustained_time 동안 지속되면 정지
+    sustained_time: 1.5      # s, 턱을 넘을 때의 짧은 전류 튐은 허용
+    instant_current: 18.0    # A, 즉시 정지 (peak 22.3A의 약 80%)
+    max_temperature: null    # °C, 데이터시트 확인 후 설정 (null = 비활성)
+    auto_recover: true       # 과전류 정지 / 하단 아님 → 하단(bit0) 복귀 후 profile 재시작
+    max_recoveries: 3        # 정상 편도 완료 없이 연속 복구 허용 횟수
+    recover_delay: 2.0       # s, 과전류 정지 후 하단 복귀 시작까지 대기
   
   # Homing Parameters
   homing:

@@ -305,8 +305,7 @@ class MainWindow(QtWidgets.QMainWindow):
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
-            self.train_worker = TrainWorker(channel, motor_id, tick)
-            self.train_worker.max_current = train_config.get('max_current', 10.0)  # Amps
+            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
             self.train_worker.start()
             
             # Train은 CAN 메시지를 받으면 연결된 것으로 확인
@@ -682,6 +681,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 st = self.motor_worker.get_status()
                 
                 if st:
+                    # 통신 상태 표시 (worker가 재연결 중이면 RECONNECTING)
+                    link_ok = st.get("connected", True)
+                    if link_ok != getattr(self, "_motor_link_shown", None):
+                        if link_ok:
+                            self.label_connect.setText("CONNECTED")
+                            self.label_connect.setStyleSheet("color: green; font-weight: bold;")
+                        else:
+                            self.label_connect.setText("RECONNECTING")
+                            self.label_connect.setStyleSheet("color: orange; font-weight: bold;")
+                        self._motor_link_shown = link_ok
+
                     # 위치 정보 업데이트
                     if "qdeg" in st:
                         self.label_q.setText(f"{st['qdeg']:+7.3f}")
@@ -1156,8 +1166,7 @@ class CoreWorker:
             motor_id = train_config.get('motor_id', 104)
             tick = train_config.get('tick', 0.0025)
             
-            self.train_worker = TrainWorker(channel, motor_id, tick)
-            self.train_worker.max_current = train_config.get('max_current', 10.0)
+            self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
             self.train_worker.start()
             time.sleep(0.5)
             
@@ -1459,8 +1468,7 @@ def main():
                     motor_id = train_config.get('motor_id', 104)
                     tick = train_config.get('tick', 0.0025)
                     
-                    self.train_worker = TrainWorker(channel, motor_id, tick)
-                    self.train_worker.max_current = train_config.get('max_current', 10.0)  # Amps
+                    self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
                     self.train_worker.start()
                     time.sleep(0.5)
                     
@@ -1629,8 +1637,7 @@ def main():
                         motor_id = train_config.get('motor_id', 104)
                         tick = train_config.get('tick', 0.0025)
                         
-                        self.train_worker = TrainWorker(channel, motor_id, tick)
-                        self.train_worker.max_current = train_config.get('max_current', 10.0)  # Amps
+                        self.train_worker = TrainWorker(channel, motor_id, tick, train_config=train_config)
                         self.train_worker.start()
                         time.sleep(0.5)
                         
